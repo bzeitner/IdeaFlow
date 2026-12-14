@@ -119,6 +119,8 @@ urlpatterns = [
     path("categories/goals/", views.category_goals, name="category_goals"),
     path("ownership/", views.idea_ownership, name="idea_ownership"),
     path("research-history/", views.research_history, name="research_history"),
+    path("research-history/run/<uuid:run_id>/", views.research_history_instrumentation, name="research_history_run"),
+    path("research-history/legacy/<int:entry_id>/", views.research_history_instrumentation, name="research_history_legacy"),
     path("research-queue/", views.research_queue, name="research_queue"),
     path("ownership/<int:pk>/", views.reassign_idea, name="reassign_idea"),
 ]

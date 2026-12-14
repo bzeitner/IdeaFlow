@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone as dt_timezone
 import json
 import logging
 import re
+from uuid import UUID
 
 from django.contrib import messages
 from django.contrib.auth import get_user_model
@@ -11,7 +12,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import BooleanField, Case, CharField, Count, DateTimeField, F, IntegerField, Min, OuterRef, Prefetch, Q, Subquery, When
+from django.db.models import BooleanField, Case, CharField, Count, DateTimeField, F, IntegerField, Min, OuterRef, Prefetch, Q, Subquery, Value, When
+from django.db.models.functions import Cast
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -2321,33 +2323,56 @@ def idea_ownership(request):
 def research_history(request):
     """Admin-only unified execution history, newest first."""
     selected_type = request.GET.get("type", "").strip()
-    runs = LLMRun.objects.select_related(
+    runs = LLMRun.objects.all()
+    legacy_entries = ResearchEntry.objects.filter(produced_by_run=None)
+    if selected_type == "legacy_research":
+        runs = runs.none()
+    elif selected_type:
+        runs = runs.filter(trace__workflow_version__workflow__key=selected_type)
+        legacy_entries = legacy_entries.none()
+
+    # Page the combined timeline before loading any models or related data.
+    run_keys = runs.order_by().annotate(
+        history_time=F("created_at"), history_kind=Value("run"), history_id=Cast("pk", CharField()),
+    ).values_list("history_time", "history_kind", "history_id")
+    legacy_keys = legacy_entries.order_by().annotate(
+        history_time=F("occurred_at"), history_kind=Value("legacy"), history_id=Cast("pk", CharField()),
+    ).values_list("history_time", "history_kind", "history_id")
+    timeline = run_keys.union(legacy_keys, all=True).order_by(
+        "-history_time", "-history_kind", "-history_id",
+    )
+    page = Paginator(timeline, 50).get_page(request.GET.get("page"))
+    keys = [
+        (kind, UUID(record_id) if kind == "run" else int(record_id))
+        for _, kind, record_id in page
+    ]
+    runs = runs.filter(pk__in=[pk for kind, pk in keys if kind == "run"]).select_related(
         "trace__workflow_version__workflow", "model_configuration",
         "trace__subject_content_type",
     ).prefetch_related(
-        "research_entries__idea",
+        Prefetch(
+            "research_entries",
+            queryset=ResearchEntry.objects.select_related("idea").defer(
+                "context", "open_questions", "question_answers",
+            ),
+        ),
         "feed_item_assessments",
         "relation_suggestions",
         "persona_reviews__votes",
         "relationship_council_reviews__votes",
-        "tool_invocations",
-        "deterministic_jobs",
-        "artifact_versions",
-        "outcome_events",
-        "child_runs",
-        "trace__events",
+    ).defer(
+        "prompt_revision_manifest", "context_manifest", "parsed_output",
+        "measurement_unavailable_reasons", "error_detail",
+        "trace__experiment_metadata", "trace__workflow_version__configuration",
+        "trace__workflow_version__prompt_revision_manifest", "model_configuration__settings",
     )
-    if selected_type and selected_type != "legacy_research":
-        runs = runs.filter(trace__workflow_version__workflow__key=selected_type)
-    elif selected_type == "legacy_research":
-        runs = runs.none()
 
-    idea_ids = set(
-        runs.filter(trace__subject_content_type__model="idea")
-        .values_list("trace__subject_object_id", flat=True)
-    )
+    idea_ids = {
+        run.trace.subject_object_id for run in runs
+        if run.trace.subject_content_type_id and run.trace.subject_content_type.model == "idea"
+    }
     ideas_by_id = Idea.objects.in_bulk(idea_ids)
-    rows = []
+    rows = {}
     for run in runs:
         workflow = run.trace.workflow_version.workflow
         research_entry = next(iter(run.research_entries.all()), None)
@@ -2403,50 +2428,7 @@ def research_history(request):
         if run.schema_valid is not None:
             scores.append(f"Schema {'valid' if run.schema_valid else 'invalid'}")
 
-        def instrumentation_value(value):
-            if value is None or value == "":
-                return "—"
-            if isinstance(value, (dict, list)):
-                return json.dumps(value, indent=2, sort_keys=True, default=str)
-            return str(value)
-
-        def instrumentation_fields(instance):
-            return [
-                {
-                    "label": field.verbose_name,
-                    "value": instrumentation_value(getattr(instance, field.attname)),
-                }
-                for field in instance._meta.concrete_fields
-            ]
-
-        instrumentation = [
-            {"title": "LLM run", "records": [instrumentation_fields(run)]},
-            {"title": "Execution trace", "records": [instrumentation_fields(run.trace)]},
-            {
-                "title": "Workflow version",
-                "records": [instrumentation_fields(run.trace.workflow_version)],
-            },
-            {
-                "title": "Model configuration",
-                "records": [instrumentation_fields(run.model_configuration)],
-            },
-        ]
-        related_instrumentation = (
-            ("Execution events", run.trace.events.all()),
-            ("Tool invocations", run.tool_invocations.all()),
-            ("Deterministic jobs", run.deterministic_jobs.all()),
-            ("Artifact versions", run.artifact_versions.all()),
-            ("Outcome events", run.outcome_events.all()),
-            ("Child runs", run.child_runs.all()),
-        )
-        for title, records in related_instrumentation:
-            records = list(records)
-            if records:
-                instrumentation.append({
-                    "title": title,
-                    "records": [instrumentation_fields(record) for record in records],
-                })
-        rows.append({
+        rows["run", run.pk] = {
             "occurred_at": run.created_at,
             "type": workflow.key,
             "type_label": workflow.name,
@@ -2468,49 +2450,36 @@ def research_history(request):
                 "measurement": run.get_measurement_status_display(),
             },
             "scores": scores,
-            "instrumentation": instrumentation,
-        })
+            "instrumentation_url": reverse("ideas:research_history_run", args=[run.pk]),
+        }
 
-    if not selected_type or selected_type == "legacy_research":
-        for entry in ResearchEntry.objects.filter(produced_by_run=None).select_related("idea", "model"):
-            rows.append({
-                "occurred_at": entry.occurred_at,
-                "type": "legacy_research",
-                "type_label": "Legacy research",
-                "status": "Succeeded",
-                "status_value": "succeeded",
-                "idea": entry.idea,
-                "title": entry.topic or "Untitled work",
-                "detail_url": reverse("ideas:view_research_entry", args=[entry.idea_id, entry.pk]),
-                "model": entry.execution_model or entry.model.name,
-                "tokens": {
-                    "total": entry.tokens_used,
-                    "input": None,
-                    "output": None,
-                    "cached": None,
-                    "reasoning": None,
-                    "measurement": "Legacy estimate" if entry.tokens_used is not None else "Unavailable",
-                },
-                "scores": [f"Effort {entry.effort}/5", f"Quality {entry.quality}/5"],
-                "instrumentation": [{
-                    "title": "Legacy research record",
-                    "records": [[
-                        {
-                            "label": field.verbose_name,
-                            "value": (
-                                json.dumps(value, indent=2, sort_keys=True, default=str)
-                                if isinstance(value, (dict, list))
-                                else "—" if value is None or value == "" else str(value)
-                            ),
-                        }
-                        for field in entry._meta.concrete_fields
-                        for value in [getattr(entry, field.attname)]
-                    ]],
-                }],
-            })
+    entries = legacy_entries.filter(pk__in=[pk for kind, pk in keys if kind == "legacy"])
+    for entry in entries.select_related("idea", "model").defer(
+        "context", "open_questions", "question_answers",
+    ):
+        rows["legacy", entry.pk] = {
+            "occurred_at": entry.occurred_at,
+            "type": "legacy_research",
+            "type_label": "Legacy research",
+            "status": "Succeeded",
+            "status_value": "succeeded",
+            "idea": entry.idea,
+            "title": entry.topic or "Untitled work",
+            "detail_url": reverse("ideas:view_research_entry", args=[entry.idea_id, entry.pk]),
+            "model": entry.execution_model or entry.model.name,
+            "tokens": {
+                "total": entry.tokens_used,
+                "input": None,
+                "output": None,
+                "cached": None,
+                "reasoning": None,
+                "measurement": "Legacy estimate" if entry.tokens_used is not None else "Unavailable",
+            },
+            "scores": [f"Effort {entry.effort}/5", f"Quality {entry.quality}/5"],
+            "instrumentation_url": reverse("ideas:research_history_legacy", args=[entry.pk]),
+        }
 
-    rows.sort(key=lambda row: row["occurred_at"], reverse=True)
-    page = Paginator(rows, 50).get_page(request.GET.get("page"))
+    page.object_list = [rows[key] for key in keys if key in rows]
     type_options = list(
         WorkflowDefinition.objects.order_by("name").values("key", "name")
     )
@@ -2526,6 +2495,55 @@ def research_history(request):
             "tabs": _tabs(request.user.profile),
         },
     )
+
+
+@role_required()
+def research_history_instrumentation(request, run_id=None, entry_id=None):
+    """Show instrumentation for one job on demand."""
+    if run_id is None:
+        entry = get_object_or_404(ResearchEntry, pk=entry_id, produced_by_run=None)
+        groups = [("Legacy research record", [entry])]
+    else:
+        run = get_object_or_404(
+            LLMRun.objects.select_related("trace__workflow_version", "model_configuration"),
+            pk=run_id,
+        )
+        groups = [
+            ("LLM run", [run]),
+            ("Execution trace", [run.trace]),
+            ("Workflow version", [run.trace.workflow_version]),
+            ("Model configuration", [run.model_configuration]),
+            ("Execution events", run.trace.events.all()),
+            ("Tool invocations", run.tool_invocations.all()),
+            ("Deterministic jobs", run.deterministic_jobs.all()),
+            ("Artifact versions", run.artifact_versions.all()),
+            ("Outcome events", run.outcome_events.all()),
+            ("Child runs", run.child_runs.all()),
+        ]
+
+    def display_value(value):
+        if value is None or value == "":
+            return "—"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, indent=2, sort_keys=True, default=str)
+        return str(value)
+
+    sections = []
+    for title, records in groups:
+        fields = [
+            [
+                {"label": field.verbose_name, "value": display_value(getattr(record, field.attname))}
+                for field in record._meta.concrete_fields
+            ]
+            for record in records
+        ]
+        if fields:
+            sections.append({"title": title, "records": fields})
+
+    return render(request, "ideas/research_history_instrumentation.html", {
+        "sections": sections,
+        "tabs": _tabs(request.user.profile),
+    })
 
 
 @role_required()
