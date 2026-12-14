@@ -423,8 +423,6 @@ table.tracking { width: 100%; border-collapse: collapse; background: var(--panel
 .queue-actions form { margin: 0; }
 .queue-next-action-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .table-wrap { overflow-x: auto; }
-.job-instrumentation-row > td { padding: 0 12px 10px; background: #fafbfc; }
-.job-instrumentation summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 .job-instrumentation section { margin: 14px 0; }
 .job-instrumentation h3 { margin: 0 0 8px; font-size: 14px; }
 .job-instrumentation dl { display: grid; grid-template-columns: minmax(150px, 220px) minmax(320px, 1fr); margin: 0; }

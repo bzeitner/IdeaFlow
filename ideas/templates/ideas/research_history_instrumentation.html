@@ -1,0 +1,22 @@
+{% extends "ideas/base.html" %}
+{% block title %}Job Instrumentation · IdeaFlow{% endblock %}
+{% block content %}
+  <h2>Job Instrumentation</h2>
+  <p><a href="{% url 'ideas:research_history' %}">Back to job history</a></p>
+  <div class="job-instrumentation">
+    {% for section in sections %}
+      <section>
+        <h3>{{ section.title }}</h3>
+        {% for record in section.records %}
+          {% if not forloop.first %}<hr>{% endif %}
+          <dl>
+            {% for field in record %}
+              <dt>{{ field.label|capfirst }}</dt>
+              <dd><pre>{{ field.value }}</pre></dd>
+            {% endfor %}
+          </dl>
+        {% endfor %}
+      </section>
+    {% endfor %}
+  </div>
+{% endblock %}

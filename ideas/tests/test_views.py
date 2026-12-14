@@ -10,7 +10,7 @@ from django.utils import timezone
 from executions.services import start_run, start_trace
 from executions.tests.helpers import make_configuration, make_workflow_version
 
-from ideas.models import EpisodeRun, EpisodeRunStatus, EpisodeStatus, FeedItem, Idea, IdeaRelation, PersonaReview, PodcastDownload, PodcastShow, Profile, RelationType, RepeatResult, RepeatResultStatus, Status
+from ideas.models import EpisodeRun, EpisodeRunStatus, EpisodeStatus, FeedItem, Idea, IdeaRelation, PersonaReview, PodcastDownload, PodcastShow, Profile, RelationType, RepeatResult, RepeatResultStatus, ResearchEntry, Status
 
 from .helpers import (
     MODEL_BACKEND,
@@ -545,6 +545,10 @@ class JobHistoryViewTests(TestCase):
         self.assertRedirects(
             response, reverse("ideas:home"), fetch_redirect_response=False
         )
+        response = self.client.get(reverse("ideas:research_history_legacy", args=[1]))
+        self.assertRedirects(
+            response, reverse("ideas:home"), fetch_redirect_response=False
+        )
 
     def test_admin_sees_legacy_entries_with_linked_idea_and_work_title(self):
         admin = make_user(email="admin@example.com", roles=["role_admin"])
@@ -565,6 +569,14 @@ class JobHistoryViewTests(TestCase):
         self.assertContains(
             response,
             reverse("ideas:view_research_entry", args=[idea.pk, entry.pk]),
+        )
+        url = reverse("ideas:research_history_legacy", args=[entry.pk])
+        self.assertContains(response, url)
+        self.assertContains(self.client.get(url), "Legacy research record")
+        self.assertEqual(
+            self.client.get(reverse("ideas:research_history"), {"type": "legacy_research"})
+            .context["page"].paginator.count,
+            1,
         )
 
     def test_jobs_are_newest_first(self):
@@ -601,7 +613,11 @@ class JobHistoryViewTests(TestCase):
         run.cached_tokens = 20
         run.reasoning_tokens = 10
         run.total_tokens = 160
-        run.save(update_fields=["input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "total_tokens"])
+        run.parsed_output = {"message": "instrumentation sentinel"}
+        run.save(update_fields=[
+            "input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens",
+            "total_tokens", "parsed_output",
+        ])
         entry = idea.research_entries.create(
             topic="Linked result", model=make_ai_model(), produced_by_run=run,
             effort=4, quality=5,
@@ -624,11 +640,15 @@ class JobHistoryViewTests(TestCase):
         self.assertContains(response, "Cached 20 · Reasoning 10")
         self.assertContains(response, "Effort 4/5")
         self.assertContains(response, "Quality 5/5")
-        self.assertContains(response, "All instrumentation data")
-        self.assertContains(response, "LLM run")
-        self.assertContains(response, "Execution trace")
-        self.assertContains(response, "Model configuration")
-        self.assertContains(response, str(run.id))
+        url = reverse("ideas:research_history_run", args=[run.pk])
+        self.assertContains(response, url)
+        self.assertNotContains(response, "instrumentation sentinel")
+        detail = self.client.get(url)
+        self.assertContains(detail, "LLM run")
+        self.assertContains(detail, "Execution trace")
+        self.assertContains(detail, "Model configuration")
+        self.assertContains(detail, "instrumentation sentinel")
+        self.assertContains(detail, str(run.id))
         self.assertEqual(
             rows[0]["detail_url"],
             reverse("ideas:view_research_entry", args=[idea.pk, entry.pk]),
@@ -648,6 +668,24 @@ class JobHistoryViewTests(TestCase):
 
         rows = list(response.context["page"].object_list)
         self.assertEqual([row["type"] for row in rows], ["repeat"])
+
+    def test_history_paginates_runs_and_legacy_entries_together(self):
+        self.client.force_login(make_user(roles=["role_admin"]), backend=MODEL_BACKEND)
+        idea = make_idea()
+        trace, _ = start_trace(make_workflow_version(key="research"), trigger="scheduler", subject=idea)
+        run, _ = start_run(trace, make_configuration(), rendered_input_hash="a" * 64)
+        model = make_ai_model()
+        idea.research_entries.bulk_create([
+            ResearchEntry(idea=idea, model=model, occurred_at=run.created_at + timedelta(seconds=i))
+            for i in range(1, 51)
+        ])
+        url = reverse("ideas:research_history")
+
+        first_page = self.client.get(url).context["page"]
+        self.assertEqual(first_page.paginator.count, 51)
+        self.assertEqual([row["type"] for row in first_page], ["legacy_research"] * 50)
+        second_page = self.client.get(url, {"page": 2}).context["page"]
+        self.assertEqual([row["type"] for row in second_page], ["research"])
 
 
 class ResearchQueueViewTests(TestCase):
